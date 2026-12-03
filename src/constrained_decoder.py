@@ -1,4 +1,6 @@
+import json
 from typing import Any
+from time import time
 from pydantic import BaseModel, PrivateAttr
 from .models import FunctionDef, PromptInput, FunctionCallOutput
 from .llm_service import LLMService
@@ -30,25 +32,54 @@ class ConstrainedDecoder(BaseModel):
         self._output_handler = OutputHandler(
             output_path=Path(self.output_path))
 
+    @staticmethod
+    def print_time(initial_time: float, final_time: float, text: str) -> str:
+        execution_time = final_time - initial_time
+        exec_time_minutes = execution_time // 60
+        exec_time_seconds = execution_time % 60
+        if exec_time_minutes == 0:
+            text = (f"\n{text}: {exec_time_seconds:.2f} "
+                    f"{'second' if exec_time_seconds == 1 else 'seconds'}")
+        else:
+            text = (f"\n{text}: {exec_time_minutes:.0f} "
+                    f"{'minute' if exec_time_minutes == 1 else 'minutes'} and "
+                    f"{exec_time_seconds:.2f} "
+                    f"{'second' if exec_time_seconds == 1 else 'seconds'}")
+        return text
+
     def decode(self) -> None:
         outputs: list[FunctionCallOutput] = []
-        for prompt in self.tests_json_data:
-            partial_prompt = gen_prompt(
-                self.functions_json_data,
-                prompt.prompt
-            )
-            function = self._function_selector.select_function(
-                self._llm,
-                partial_prompt
-            )
-            parameters = (
-                self._parameter_generator.generate_parameters(
-                    self._llm, function, partial_prompt))
-            outputs.append(
-                FunctionCallOutput(
-                    prompt=prompt.prompt,
-                    name=function.name,
-                    parameters=parameters
-                )
-            )
+        terminal_output: str = "\nCall me maybe - output generation:\n"
+        for index, prompt in enumerate(self.tests_json_data):
+            initial_time = time()
+            partial_prompt: str = gen_prompt(self.functions_json_data,
+                                             prompt.prompt)
+            if index == 0:
+                terminal_output += "\n" + "=" * 130
+            terminal_output += f"\n{index + 1}º prompt: {prompt.prompt}"
+            prompt_output = ("\n  {\n    \"prompt\": "
+                             f"{json.dumps(prompt.prompt, ensure_ascii=False)}"
+                             ",\n    \"name\": \"")
+            print("\n" * 50 + terminal_output + prompt_output)
+            function = self._function_selector.select_function(self._llm,
+                                                               partial_prompt)
+            prompt_output += function.name + '",\n    "parameters": {'
+            print("\n" * 50 + terminal_output + prompt_output)
+            parameters = (self._parameter_generator.generate_parameters(
+                    self._llm, partial_prompt, function, prompt_output))
+            prompt_output += ", ".join((f"\"{name}\": \"{value}\""
+                                        if isinstance(value, str)
+                                        else f"\"{name}\": {value}")
+                                       for name, value in parameters.items())
+            prompt_output += '}\n  }'
+            final_time = time()
+            terminal_output += prompt_output
+            terminal_output += self.print_time(
+                initial_time, final_time, "Execution time")
+            terminal_output += "\n" + "=" * 130
+            print("\n" * 50 + terminal_output)
+            outputs.append(FunctionCallOutput(
+                    prompt=prompt.prompt, name=function.name,
+                    parameters=parameters))
         self._output_handler.save_output(outputs)
+        print(f"\nFinal output saved in '{self.output_path}'")

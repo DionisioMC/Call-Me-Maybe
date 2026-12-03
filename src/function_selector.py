@@ -26,7 +26,7 @@ class FunctionSelector(BaseModel):
         if not self.functions:
             raise ValueError("No functions available.")
         function_tokens = self.get_function_tokens(llm_service)
-        candidates = dict(function_tokens)
+        candidates: dict[str, list[int]] = dict(function_tokens)
         generated_tokens: list[int] = []
         quote_tokens: list[int] = llm_service.encode('"')
         if len(quote_tokens) != 1:
@@ -34,7 +34,7 @@ class FunctionSelector(BaseModel):
                 "The quotation mark must be represented by one token.")
         quote_id: int = quote_tokens[0]
         max_length = max(len(tokens) for tokens in candidates.values())
-        prompt_tokens = llm_service.encode(prompt)
+        prompt_tokens: list[int] = llm_service.encode(prompt)
         for position in range(max_length + 1):
             allowed_ids: set[int] = set()
             can_end = False
@@ -52,12 +52,9 @@ class FunctionSelector(BaseModel):
             next_token = max(allowed_ids,
                              key=lambda token_id: logits[token_id])
             if next_token == quote_id and can_end:
-                selected_tokens = generated_tokens
-                selected_name = next(
+                selected_name: str | None = next(
                     (name for name, tokens in function_tokens.items()
-                        if tokens == selected_tokens),
-                    None
-                )
+                        if tokens == generated_tokens), None)
                 if selected_name is None:
                     raise RuntimeError(
                         "Could not identify the selected function.")
