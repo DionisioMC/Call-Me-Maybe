@@ -41,9 +41,9 @@ class ParameterGenerator(BaseModel):
                 prompt_output += '"'
                 value = self.generate_string(llm_service, prompt,
                                              prompt_output)
-                prompt_output += (f"\"{value}\""
+                prompt_output += (f"{value}\""
                                   if (index == len(parameter_items) - 1)
-                                  else f"\"{value}\", ")
+                                  else f"{value}\", ")
             else:
                 raise ValueError(
                     f"Unsupported parameter type: {definition.type}")
@@ -165,10 +165,7 @@ class ParameterGenerator(BaseModel):
         return candidates[selected_token]
 
     def generate_string(
-        self,
-        llm_service: LLMService,
-        prompt: str,
-        prompt_output: str,
+        self, llm_service: LLMService, prompt: str, prompt_output: str,
     ) -> str:
         valid_tokens: list[int] = self.token_manager.valid_tokens_str
         generated_ids: list[int] = []
@@ -176,21 +173,30 @@ class ParameterGenerator(BaseModel):
             input_ids: list[int] = llm_service.encode(prompt + prompt_output)
             input_ids.extend(generated_ids)
             logits: list[float] = llm_service.get_logits(input_ids)
-            valid_ids: list[int] = [token_id for token_id in valid_tokens
-                                    if token_id < len(logits)]
+            valid_ids: list[int] = [token_id for token_id in valid_tokens]
             if not valid_ids:
                 raise RuntimeError(
                     "No valid tokens available for string generation.")
-            next_token = max(
+            next_token: int = max(
                 valid_ids, key=lambda token_id: logits[token_id])
             generated_ids.append(next_token)
             generated_text: str = llm_service.decode(generated_ids)
+            if generated_text.startswith('(\\'):
+                generated_text = generated_text.replace('(\\', '\\\\')
+            if generated_text.startswith(' *'):
+                generated_text = generated_text.replace(' *', '*')
+            if generated_text.endswith('",'):
+                generated_text = generated_text.replace('",', '"')
+            if generated_text.endswith(')"'):
+                generated_text = generated_text.replace(')"', '"')
+            if generated_text.endswith('\\"'):
+                generated_text = generated_text.replace('\\"', '"')
             candidate: str = f'"{generated_text}'
+            print(candidate)
             try:
                 value = json.loads(candidate)
-                print("Value " + value)
                 if isinstance(value, str):
                     return value
             except json.JSONDecodeError:
                 continue
-        raise RuntimeError("Maximum string generation length reached. ")
+        raise RuntimeError("Maximum string generation length reached.")

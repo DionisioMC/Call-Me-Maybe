@@ -7,11 +7,7 @@ from .llm_service import LLMService
 
 class TokenManager(BaseModel):
     id_content_vocab: dict[int, str]
-    valid_tokens_num: tuple[
-        list[int],
-        list[int],
-        list[int],
-        list[int]]
+    valid_tokens_num: tuple[list[int], list[int], list[int], list[int]]
     valid_tokens_bool: tuple[list[int], list[int]]
     valid_tokens_str: list[int]
     _id_content_vocab: dict[int, str] = PrivateAttr()
@@ -39,9 +35,9 @@ class TokenManager(BaseModel):
             valid_tokens_str=valid_tokens_str)
 
     @staticmethod
-    def get_valid_tokens_num(
-        vocabulary: dict[int, str]
-    ) -> tuple[list[int], list[int], list[int], list[int]]:
+    def get_valid_tokens_num(vocabulary: dict[int, str]
+                             ) -> tuple[list[int], list[int], list[int],
+                                        list[int]]:
         valid_minus_token: list[int] = []
         valid_tokens: list[int] = []
         valid_tokens_last: list[int] = []
@@ -120,19 +116,20 @@ class TokenManager(BaseModel):
                 valid_minus_token, point_tokens)
 
     @staticmethod
-    def get_valid_tokens_bool(
-        llm: LLMService
-    ) -> tuple[list[int], list[int]]:
-        true_tokens = llm.encode("true")
-        false_tokens = llm.encode("false")
-        return true_tokens, false_tokens
+    def get_valid_tokens_bool(llm_service: LLMService
+                              ) -> tuple[list[int], list[int]]:
+        true_tokens = llm_service.encode("true")
+        false_tokens = llm_service.encode("false")
+        return (true_tokens, false_tokens)
 
     @staticmethod
     def get_valid_tokens_str(vocabulary: dict[int, str]) -> list[int]:
         valid_tokens = []
         for token_id, token in vocabulary.items():
-            if '"' not in token:
+            if ('"' not in token and "Ċ" not in token and "ĉ" not in token
+                    and "č" not in token):
                 valid_tokens.append(token_id)
-            elif token.count('"') == 1 and token.endswith('"'):
+            elif token.count('"') == 1 and (token.endswith('"')
+                                            or token.endswith('",')):
                 valid_tokens.append(token_id)
         return valid_tokens
