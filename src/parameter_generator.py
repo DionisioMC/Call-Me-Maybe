@@ -30,20 +30,16 @@ class ParameterGenerator(BaseModel):
                                              definition.type,
                                              allowed_terminators,
                                              prompt_output)
-                prompt_output += (f"{value}, " if index == parameter_items
-                                  else f"{value}")
+                prompt_output += (f"{value}" if is_last else f"{value}, ")
             elif definition.type == "boolean":
                 value = self.generate_boolean(llm_service, prompt,
                                               prompt_output)
-                prompt_output += (f"{value}, " if index == parameter_items
-                                  else f"{value}")
+                prompt_output += (f"{value}" if is_last else f"{value}, ")
             elif definition.type == "string":
                 prompt_output += '"'
                 value = self.generate_string(llm_service, prompt,
                                              prompt_output)
-                prompt_output += (f"{value}\""
-                                  if (index == len(parameter_items) - 1)
-                                  else f"{value}\", ")
+                prompt_output += (f"{value}\"" if is_last else f"{value}\", ")
             else:
                 raise ValueError(
                     f"Unsupported parameter type: {definition.type}")
@@ -105,10 +101,10 @@ class ParameterGenerator(BaseModel):
                                                allowed_terminators
                                                if token_text.endswith(ending)),
                                               None)
-                number_piece: str = (token_text[:-1] if terminator is not None
+                number_piece: str = (token_text[:-1] if terminator
                                      else token_text)
                 candidate: str = generated_text + number_piece
-                if terminator is not None:
+                if terminator:
                     if self.is_complete_number(candidate, number_type):
                         terminating_ids[token_id] = terminator
                 elif self.is_valid_number_prefix(candidate, number_type):
@@ -117,14 +113,10 @@ class ParameterGenerator(BaseModel):
                     continuation_ids.append(token_id)
             allowed_ids: set[int] = set(continuation_ids).union(set(
                 terminating_ids))
-            if not allowed_ids:
-                raise RuntimeError("No valid numerical tokens for prefix "
-                                   f"{generated_text}")
             input_ids: list[int] = (llm_service.encode(prompt + prompt_output)
                                     + generated_ids)
             logits: list[float] = llm_service.get_logits(input_ids)
-            next_token = max(allowed_ids, key=lambda token_id: logits[token_id]
-                             )
+            next_token = max(allowed_ids, key=lambda id: logits[id])
             token_text = llm_service.decode([next_token])
             if next_token in terminating_ids:
                 try:
@@ -170,15 +162,10 @@ class ParameterGenerator(BaseModel):
         valid_tokens: list[int] = self.token_manager.valid_tokens_str
         generated_ids: list[int] = []
         for _ in range(64):
-            input_ids: list[int] = llm_service.encode(prompt + prompt_output)
-            input_ids.extend(generated_ids)
+            input_ids: list[int] = (llm_service.encode(prompt + prompt_output)
+                                    + generated_ids)
             logits: list[float] = llm_service.get_logits(input_ids)
-            valid_ids: list[int] = [token_id for token_id in valid_tokens]
-            if not valid_ids:
-                raise RuntimeError(
-                    "No valid tokens available for string generation.")
-            next_token: int = max(
-                valid_ids, key=lambda token_id: logits[token_id])
+            next_token: int = max(valid_tokens, key=lambda id: logits[id])
             generated_ids.append(next_token)
             generated_text: str = llm_service.decode(generated_ids)
             if generated_text.startswith('(\\'):
@@ -192,7 +179,6 @@ class ParameterGenerator(BaseModel):
             if generated_text.endswith('\\"'):
                 generated_text = generated_text.replace('\\"', '"')
             candidate: str = f'"{generated_text}'
-            print(candidate)
             try:
                 value = json.loads(candidate)
                 if isinstance(value, str):
