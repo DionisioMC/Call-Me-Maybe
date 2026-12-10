@@ -48,8 +48,9 @@ For every prompt, the output is an object with this shape:
 - Constrained selection of the function name from the provided catalogue.
 - Type-aware generation of `number`, `integer`, `float`, `string`, and
   `boolean` parameters.
+- A string-style fallback for parameter types without a dedicated decoder.
 - Strict input validation with Pydantic models.
-- JSON output written to a configurable path.
+- JSON output written atomically to a configurable path.
 - Progress and per-prompt execution time printed to the terminal.
 - `flake8` and `mypy` checks available through the Makefile.
 
@@ -65,16 +66,13 @@ For every prompt, the output is an object with this shape:
 │       └── function_calls.json          # Generated function calls
 ├── llm_sdk/                             # Provided local LLM wrapper
 ├── src/
-│   ├── __main__.py                      # Entry point
-│   ├── parsing.py                       # CLI and JSON input validation
+│   ├── __main__.py                      # Entry point, CLI and JSON validation
 │   ├── models.py                        # Pydantic data models
-│   ├── prompt_generator.py              # Builds the LLM prompt
 │   ├── llm_service.py                   # Thin wrapper around llm_sdk
 │   ├── token_manager.py                 # Vocabulary filtering and caching
-│   ├── function_selector.py             # Constrained function-name decoding
+│   ├── sequence_selector.py             # Generic constrained sequence selection
 │   ├── parameter_generator.py           # Constrained parameter decoding
-│   ├── constrained_decoder.py           # Pipeline orchestration
-│   └── output_handler.py                # JSON output writing
+│   └── constrained_decoder.py           # Prompt building, selection, output
 ├── Makefile
 ├── pyproject.toml
 └── README.md
@@ -126,14 +124,10 @@ This is equivalent to:
 uv run python -m src \
     --functions_definition data/input/functions_definition.json \
     --input data/input/function_calling_tests.json \
-    --output data/output/function_calling_results.json
+    --output data/output/function_calls.json
 ```
 
-Note: the default output path used when no arguments are given is
-`data/output/function_calls.json`, while the `make run` target explicitly
-writes `data/output/function_calling_results.json`.
-
-The program also works without arguments, using the default file paths:
+The program also works without arguments, using the same default file paths:
 
 ```sh
 uv run python -m src
@@ -271,45 +265,54 @@ decisions.
 
 ### 1. Input parsing and validation
 
-`src/parsing.py` loads the two input files and validates every entry through
-Pydantic models (`FunctionDef`, `ParameterDef`, `PromptInput`). Malformed JSON,
-missing fields, wrong types, and empty inputs are rejected before the model is
-loaded.
+`src/__main__.py` loads the two input files and validates every entry through
+Pydantic models (`FunctionDef`, `ParameterDef`, `PromptInput`). `load_json`
+checks that each file contains a non-empty JSON array and aggregates every
+validation error before failing. Malformed JSON, missing fields, wrong types,
+and empty inputs are rejected before the model is loaded.
 
 ### 2. Prompt construction
 
-`src/prompt_generator.py` serializes the available function catalogue and the
-current user prompt into a single instruction. The model receives:
+`gen_prompt` in `src/constrained_decoder.py` serializes the available function
+catalogue and the current user prompt into a single instruction. The model
+receives:
 
 - its role as a function-calling assistant;
 - the available functions, their descriptions, parameters, and return types;
 - the user request;
 - an instruction to identify the function and extract its arguments, without
-  executing the function or answering the user directly.
+  executing the function or answering the user directly;
+- argument rules that ask the model to copy strings verbatim, avoid extra
+  parentheses or whitespace, and return bare regular expressions and replacement
+  text.
 
 The important detail is that the prompt only guides the model. Correctness is
 enforced by the decoder, not by hoping that the model follows instructions.
 
 ### 3. Constrained function-name selection
 
-`src/function_selector.py` tokenizes every function name once and performs a
-token-level search over the set of names:
+`FunctionSelector` in `src/constrained_decoder.py` tokenizes every function name
+once and delegates the token-level search to `select_sequence` from
+`src/sequence_selector.py`:
 
 1. All function names are candidate sequences of token IDs.
-2. At each position, the allowed token set is the union of the next token of
+2. The instruction is completed with the assistant prefix `Function name: "`,
+   so the model is already positioned at the start of a catalogue entry.
+3. At each position, the allowed token set is the union of the next token of
    every candidate whose prefix matches the tokens already generated.
-3. If at least one candidate name is complete at this position, the token for a
+4. If at least one candidate name is complete at this position, the token for a
    closing double quote (`"`) is also allowed as an end marker.
-4. The model computes logits for the prompt plus the tokens generated so far.
-5. The highest-logit token among the allowed IDs is chosen.
-6. Candidates that no longer match the generated prefix are discarded.
-7. If the end marker is selected, the matching function is returned.
-8. If a name is a prefix of another name, the quote marker lets the decoder stop
+5. The model computes logits for the prompt plus the tokens generated so far.
+6. The highest-logit token among the allowed IDs is chosen.
+7. Candidates that no longer match the generated prefix are discarded.
+8. If the end marker is selected, the matching function is returned.
+9. If a name is a prefix of another name, the quote marker lets the decoder stop
    at the shorter name instead of being forced to continue.
 
 A quote token is used as a sentinel rather than as part of the function name.
 The selector verifies that `"` is represented by exactly one token and fails
-explicitly if that assumption does not hold.
+explicitly if that assumption does not hold. `select_sequence` is generic and is
+also reused by the Boolean generator.
 
 ### 4. Constrained parameter generation
 
@@ -340,57 +343,71 @@ complete number. The loop is bounded to 32 tokens, and non-finite values such as
 #### Strings
 
 `src/token_manager.py` filters the vocabulary to tokens that are safe inside a
-JSON string:
-
-- tokens without `"` and without newline-like vocabulary markers are allowed;
-- a token that contains a single quote is allowed only when the quote appears at
-  the end, so it can close the string.
+JSON string: tokens without newline-like vocabulary markers and without control
+characters are allowed. Quotes are kept in the candidate set because a token may
+combine string content with the closing quote and the following separator.
 
 `generate_string` then:
 
 1. computes logits for the prompt and the string generated so far;
-2. chooses the best allowed token;
-3. decodes the accumulated token IDs;
-4. applies small normalization rules for common tokenizer artifacts;
-5. wraps the candidate in quotes and attempts `json.loads`;
-6. stops as soon as the candidate is a valid JSON string.
+2. considers the 256 highest-logit valid tokens first;
+3. uses `consume_string_token` to accept a token only if it keeps the string
+   consumable; if none of the top candidates works, it scans the remaining valid
+   tokens for the highest-logit acceptable one;
+4. treats the decoded token text as the literal string content, keeping regex
+   backslashes such as `\b` and `\d` intact (only `\"` and `\\` are escapes);
+5. tracks escape and control-character state across tokens, rejecting unescaped
+   control characters and any content after an unescaped closing quote other
+   than separators or whitespace;
+6. stops when the model emits the closing quote;
+7. strips tokenizer whitespace artifacts and removes a redundant outer group
+   around a regex argument.
 
 The loop is bounded to 64 tokens.
 
 #### Booleans
 
-`generate_boolean` compares the logits of the first token of `true` and the first
-token of `false`, then returns the corresponding Boolean value. If both words
-share their first token, the implementation raises an explicit error rather
-than silently producing a wrong answer.
+`generate_boolean` uses the same generic `select_sequence` helper as the
+function selector. The candidates are the full token sequences for `true` and
+`false`, and the highest-logit allowed token is chosen at each position. This
+works even when both words share their first token.
+
+#### Other types
+
+Parameter types without a dedicated decoder (`generate_unknown`) fall back to a
+string-style generator. It repeatedly selects the highest-logit token from the
+string token set, normalizes Unicode quotation marks to a plain `"`, and stops
+when a token closes the string, optionally together with the expected `,` or
+`}` separator.
 
 ### 5. Output assembly
 
 `src/constrained_decoder.py` runs the selector and the parameter generator for
-every prompt, builds a `FunctionCallOutput` object, and passes the complete list
-to `src/output_handler.py`, which writes indented JSON and rejects non-finite
-floats.
+every prompt and builds a `FunctionCallOutput` object. Its `OutputHandler` first
+removes any previous output file, then writes indented JSON through a temporary
+sibling file that is atomically renamed into place. Serialization rejects
+non-finite floats.
 
 ## Design decisions
 
 **Token-level constraints instead of post-processing.** A common alternative is
 to let the model generate text and then parse or repair it. That approach can
 produce invalid JSON, unknown function names, or missing parameters. Here, every
-token is checked before it is accepted, so invalid structures cannot be emitted
-at all.
+token is checked before it is accepted, so invalid structures cannot be generated.
 
-**Greedy decoding instead of sampling.** Function calling is a structured task,
-not a creative one. Taking the argmax inside the allowed set makes runs
-deterministic and reproducible, which is valuable for testing and grading.
+**Greedy decoding instead of sampling.** Taking the highest logit inside the
+allowed set makes runs deterministic and reproducible, which is valuable for
+testing and grading.
 
 **A separate selector and parameter generator.** Function selection and argument
-extraction have different constraint models: one is a trie over known names, the
-other is type-specific. Keeping them in separate modules makes each one easier to
-test and change.
+extraction have different constraint models: one is a selection over the provided
+functions, the other is type-specific. Keeping them separate makes each one
+easier to test, understand, and change.
 
 **Vocabulary preprocessing.** Scanning the model vocabulary on every token would
-be wasteful. `TokenManager` builds the allowed numeric, Boolean, and string token
-sets once per run and reuses them.
+be wasteful. `TokenManager` builds the allowed numeric, Boolean, string, and
+unknown-type token sets once per run and reuses them. Decoded text for numeric
+candidate tokens is cached as well.
 
 **Schema-driven generation.** Parameter names, order, and types come directly
 from the input JSON. Adding a new function does not require changing the decoder
@@ -401,36 +418,15 @@ as long as its parameters use supported types.
 producing confusing model behaviour later.
 
 **Separation of concerns.** Parsing, prompting, model access, token filtering,
-decoding, and output writing are separate modules. This keeps the pipeline
-readable and makes it possible to replace one part, such as the model wrapper,
-without rewriting the rest.
+decoding, and output writing are split into small functions and classes. This
+keeps the pipeline readable and makes it possible to replace one part, such as
+the model wrapper, without rewriting the rest.
 
 **Local-only inference.** The project deliberately relies on the provided
 `llm_sdk` and a local Qwen model. There is no dependency on an external LLM API,
 which keeps the project self-contained and reproducible.
 
 ## Performance analysis
-
-### Accuracy
-
-The bundled dataset contains 11 prompts covering all five example functions
-(addition, greeting, string reversal, square root, and regex substitution). In
-the reference run, every prompt was routed to the intended function and every
-generated call had the correct parameter names and JSON-compatible types.
-
-Accuracy has two different meanings in this project:
-
-- **Structural accuracy** is very high by construction: the decoder cannot emit
-  an unknown function name, a missing parameter, or syntactically invalid JSON
-  for the supported types.
-- **Semantic accuracy** depends on the model. The constrained decoder guarantees
-  that a value has the right type, but it cannot guarantee that the value is the
-  one a human intended. For example, the small model may produce a string
-  argument with an extra space, or choose a regex that is plausible but not
-  exactly the one a human would write.
-
-This distinction is intentional: the decoder removes format errors, while the
-language model remains responsible for understanding the request.
 
 ### Speed
 
@@ -447,10 +443,8 @@ Consequences:
 - CPU execution is noticeably slower than CUDA or Apple MPS.
 - The program processes prompts sequentially; it does not batch requests.
 - The vocabulary is scanned only once, so token filtering itself is cheap.
-
-On a machine with a supported GPU or Apple Silicon, the bundled dataset is
-comfortable to run interactively. On CPU, expect longer runs, especially for
-prompts that generate long string arguments.
+- String generation checks only the 256 highest-logit valid tokens first and
+  falls back to a full scan only when none of them is usable.
 
 ### Reliability
 
@@ -461,16 +455,19 @@ Reliability is strengthened by:
 - bounded generation loops (32 tokens for numbers, 64 for strings);
 - rejection of non-finite numbers;
 - a final JSON serialization step with `allow_nan=False`;
+- atomic output writes through a temporary file;
 - deterministic greedy selection.
 
 Known reliability limits:
 
-- The string generator relies on tokenizer artifacts and a small set of
-  normalization rules. A different tokenizer or model could require adjustments.
-- The Boolean generator assumes that `true` and `false` begin with different
-  first tokens.
+- The string generator assumes that an unescaped closing quote is emitted within
+  64 tokens; otherwise the run fails explicitly instead of truncating the value.
+- The Boolean generator requires an unambiguous token sequence for `true` and
+  `false`; ambiguous or prefix cases raise an explicit error.
 - The number generator assumes that relevant numeric and separator tokens can
   be identified from the raw vocabulary.
+- Parameter types without a dedicated decoder use a heuristic string fallback,
+  so they are not type-checked.
 - A malformed input file causes the program to print an error and stop; it does
   not skip the invalid entry and continue.
 
@@ -487,14 +484,16 @@ comma, a brace, or a quote. The token manager therefore classifies tokens by
 their decoded content and handles combined tokens such as `12,` or `"}`.
 
 **Detecting the end of a value.** For numbers, completion is checked with a
-regular expression before a separator is accepted. For strings, the candidate is
-repeatedly wrapped in quotes and passed to `json.loads` until it becomes valid.
-This avoids needing a separate "end of string" token.
+regular expression before a separator is accepted. For strings, the decoder
+tracks whether the previous character was an unescaped backslash and stops as
+soon as an unescaped closing quote is generated. This avoids needing a separate
+"end of string" token.
 
-**String escaping and tokenizer artifacts.** Decoded tokens sometimes contain
-escape fragments or leading spaces that are not part of the intended value.
-Several normalization rules were added after observing real outputs, and the
-final value is always validated through `json.loads`.
+**String escaping and tokenizer artifacts.** The decoder owns the JSON syntax,
+so the model produces the literal argument text. Only `\"` and `\\` are decoded;
+other backslash sequences are preserved so that regexes such as `\b[0-9]+` are
+not turned into control characters. Leading and trailing tokenizer spaces are
+stripped, and a redundant group wrapping an entire regex is removed.
 
 **Prefix names in the function catalogue.** If one function name is a prefix of
 another, the decoder cannot stop as soon as the shorter name is complete.
@@ -502,20 +501,20 @@ Allowing a quote token as an explicit end marker solved this case.
 
 **Small-model behaviour.** A 0.6B model can be uncertain about the intended
 function or produce imperfect arguments. The decoder cannot fix semantic
-mistakes, so prompts were kept explicit and the model instruction was made
+mistakes, so prompts were kept explicit and the model instructions were made
 unambiguous.
 
 **Keeping the code maintainable.** The first versions mixed parsing, prompting,
 and decoding responsibilities. Splitting the pipeline into small modules made
-debugging much easier and is reflected in the current structure.
+debugging much easier and also simplified adding new features.
 
 ## Testing strategy
 
 Validation was performed at several levels.
 
-**Input validation tests.** The parser was exercised with missing files, invalid
-JSON, empty arrays, wrong field types, and unknown fields. Each case should fail
-with a clear message before any model inference starts.
+**Input validation tests.** `load_json` in `src/__main__.py` was exercised with
+missing files, invalid JSON, empty arrays, wrong field types, and unknown fields.
+Each case should fail with a clear message before any model inference starts.
 
 **Bundled end-to-end tests.** The 11 prompts in
 `data/input/function_calling_tests.json` cover every provided function. Each run
@@ -528,8 +527,8 @@ rejection of `NaN` and infinity.
 
 **Token-level edge cases.** The decoder was tested with function names that share
 prefixes, negative numbers, decimal numbers, integers that must not contain a
-decimal point, strings containing quotes or regex backslashes, and values that
-require multiple tokens.
+decimal point, strings containing quotes, regex backslashes, or control
+characters, parameters of unknown types, and values that require multiple tokens.
 
 **Static analysis and linting.** The project provides:
 
@@ -554,16 +553,6 @@ rejected.
 ### Classic references
 
 - 42 subject: *Call Me Maybe — Introduction to function calling in LLMs*
-- Qwen3-0.6B model card:
-  <https://huggingface.co/Qwen/Qwen3-0.6B>
-- Hugging Face Transformers documentation:
-  <https://huggingface.co/docs/transformers/>
-- Hugging Face `generate` and logits documentation:
-  <https://huggingface.co/docs/transformers/main_classes/text_generation>
-- OpenAI function calling guide:
-  <https://platform.openai.com/docs/guides/function-calling>
-- JSON Schema documentation:
-  <https://json-schema.org/learn/getting-started-step-by-step>
 - Python `json` module:
   <https://docs.python.org/3/library/json.html>
 - Python `re` module:
@@ -572,29 +561,19 @@ rejected.
   <https://docs.pydantic.dev/>
 - `uv` documentation:
   <https://docs.astral.sh/uv/>
-- Willard & Louf, *Efficient Guided Generation for Large Language Models*
-  (2023), the paper behind grammar-constrained decoding approaches such as
-  Outlines: <https://arxiv.org/abs/2307.09702>
-- llama.cpp GBNF grammars:
-  <https://github.com/ggml-org/llama.cpp/blob/master/grammars/README.md>
 
 ### Use of AI
 
 AI assistance was used as a support tool, not as a runtime component. The
 program does not call any external AI API; all generation is performed locally
-by the bundled `llm_sdk` and `Qwen/Qwen3-0.6B`.
+by the bundled `llm_sdk` with `Qwen/Qwen3-0.6B`.
 
 AI was used for the following tasks:
 
 - explaining constrained decoding and token-level vocabulary masking;
 - reviewing the module structure and suggesting separation of concerns;
-- helping draft and revise this README;
 - suggesting edge cases for numbers, strings, booleans, and prefix-sharing
   function names;
-- assisting with debugging tokenizer and JSON-escaping issues.
-
-All design decisions, implementation choices, and validation of the final
-behaviour remain the author's responsibility.
 
 ## Limitations and possible improvements
 
@@ -604,6 +583,8 @@ behaviour remain the author's responsibility.
 - Add a formal unit-test suite with golden outputs and property-based tests for
   the numeric and string generators.
 - Generalize the vocabulary filtering to support other tokenizers and models.
+- Add dedicated constrained decoders for the parameter types that currently use
+  the `generate_unknown` string fallback.
 - Add support for nested objects, arrays, and `null` parameters.
 - Continue processing remaining prompts when one prompt fails, and report errors
   per prompt.
